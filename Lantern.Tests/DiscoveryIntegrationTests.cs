@@ -10,6 +10,7 @@ namespace Lantern.Tests;
 /// Note: True cross-instance discovery requires different machines or network interface simulation.
 /// These tests verify the behavior under realistic conditions.
 /// </summary>
+[Collection(DiscoveryTestCollection.Name)]
 public sealed class DiscoveryIntegrationTests : IAsyncLifetime
 {
     private DeviceDiscovery? _discovery1;
@@ -21,7 +22,7 @@ public sealed class DiscoveryIntegrationTests : IAsyncLifetime
         _localDevice1 = new LocalDevice(Guid.NewGuid(), "Device1", 5001);
 
         // Create discovery instance
-        _discovery1 = new DeviceDiscovery(_localDevice1);
+        _discovery1 = new DeviceDiscovery(_localDevice1, DiscoveryTestCollection.AvailablePortOptions());
     }
 
     public async Task DisposeAsync()
