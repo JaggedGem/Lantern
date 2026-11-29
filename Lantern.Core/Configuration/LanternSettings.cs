@@ -24,6 +24,7 @@ public sealed record LanternSettings
     public bool ShowNotifications { get; init; } = true;
     public bool MinimizeToTray { get; init; }
     public bool StartWithWindows { get; init; }
+    public bool ShowAnimations { get; init; } = true;
     public string Theme { get; init; } = "System";
 
     public void Validate()

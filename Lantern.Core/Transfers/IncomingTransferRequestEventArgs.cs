@@ -6,8 +6,16 @@ namespace Lantern.Transfers;
 public sealed class IncomingTransferRequestEventArgs : EventArgs
 {
     private readonly TaskCompletionSource<string?> _decision = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    internal IncomingTransferRequestEventArgs(Transfer transfer) => Transfer = transfer;
+    internal IncomingTransferRequestEventArgs(Transfer transfer, string? remoteEndPoint = null)
+    {
+        Transfer = transfer;
+        RemoteEndPoint = remoteEndPoint;
+    }
     public Transfer Transfer { get; }
+
+    /// <summary>Remote endpoint snapshot ("ip:port") of the requesting connection.</summary>
+    public string? RemoteEndPoint { get; }
+
     public bool Accept(string destinationDirectory)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(destinationDirectory);

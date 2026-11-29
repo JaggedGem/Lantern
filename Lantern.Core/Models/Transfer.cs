@@ -8,7 +8,7 @@ public sealed class Transfer
 {
     private Transfer(Guid id, Guid sourceDeviceId, Guid destinationDeviceId,
         TransferDirection direction, IReadOnlyList<TransferFile> files, long totalBytes,
-        DateTimeOffset createdAt)
+        DateTimeOffset createdAt, Guid? retryOfTransferId = null)
     {
         Id = id;
         SourceDeviceId = sourceDeviceId;
@@ -18,6 +18,7 @@ public sealed class Transfer
         TotalBytes = totalBytes;
         CreatedAt = createdAt.ToUniversalTime();
         Status = TransferStatus.Pending;
+        RetryOfTransferId = retryOfTransferId;
     }
 
     private Transfer(Transfer previous, TransferStatus status, long? transferredBytes = null,
@@ -35,6 +36,7 @@ public sealed class Transfer
         StartedAt = startedAt?.ToUniversalTime() ?? previous.StartedAt;
         FinishedAt = finishedAt?.ToUniversalTime();
         Error = error;
+        RetryOfTransferId = previous.RetryOfTransferId;
     }
 
     public Guid Id { get; }
@@ -50,14 +52,18 @@ public sealed class Transfer
     public DateTimeOffset? FinishedAt { get; }
     public TransferError? Error { get; }
 
+    /// <summary>The earlier failed outgoing transfer this operation retries, when applicable.</summary>
+    public Guid? RetryOfTransferId { get; }
+
     public static Transfer CreateSending(Guid localDeviceId, Guid destinationDeviceId,
-        IEnumerable<TransferFile> files, DateTimeOffset createdAt, Guid? transferId = null)
+        IEnumerable<TransferFile> files, DateTimeOffset createdAt, Guid? transferId = null,
+        Guid? retryOfTransferId = null)
     {
         ValidateId(localDeviceId, nameof(localDeviceId));
         ValidateId(destinationDeviceId, nameof(destinationDeviceId));
         var id = transferId ?? Guid.NewGuid();
         ValidateId(id, nameof(transferId));
-        return Create(id, localDeviceId, destinationDeviceId, TransferDirection.Sending, files, createdAt);
+        return Create(id, localDeviceId, destinationDeviceId, TransferDirection.Sending, files, createdAt, retryOfTransferId);
     }
 
     public static Transfer CreateReceiving(Guid transferId, Guid sourceDeviceId, Guid localDeviceId,
@@ -135,7 +141,8 @@ public sealed class Transfer
     }
 
     private static Transfer Create(Guid id, Guid sourceDeviceId, Guid destinationDeviceId,
-        TransferDirection direction, IEnumerable<TransferFile> files, DateTimeOffset createdAt)
+        TransferDirection direction, IEnumerable<TransferFile> files, DateTimeOffset createdAt,
+        Guid? retryOfTransferId = null)
     {
         if (sourceDeviceId == destinationDeviceId)
             throw new ArgumentException("Source and destination must be different installations.", nameof(destinationDeviceId));
@@ -175,7 +182,7 @@ public sealed class Transfer
         }
 
         return new Transfer(id, sourceDeviceId, destinationDeviceId, direction,
-            Array.AsReadOnly(manifest), total, createdAt);
+            Array.AsReadOnly(manifest), total, createdAt, retryOfTransferId);
     }
 
     private static void ValidateId(Guid id, string parameterName)

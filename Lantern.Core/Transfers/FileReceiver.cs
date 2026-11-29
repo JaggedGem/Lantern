@@ -5,16 +5,19 @@ using Lantern.Networking.Protocol;
 
 namespace Lantern.Transfers;
 
+internal sealed record ReceivedFilesResult(string DestinationDirectory, IReadOnlyList<TransferFileResult> Files);
+
 internal sealed class FileReceiver
 {
     // A complete transfer is published as one new directory. Existing user files are never overwritten.
-    public async Task<string> ReceiveAsync(
+    public async Task<ReceivedFilesResult> ReceiveAsync(
         Connection connection,
         Transfer transfer,
         string destinationDirectory,
         TimeSpan timeout,
         Action<long, Guid> progress,
-        CancellationToken token
+        CancellationToken token,
+        Action<TransferFile, string>? onFileVerified = null
     )
     {
         var root = Path.GetFullPath(destinationDirectory);
@@ -31,6 +34,7 @@ internal sealed class FileReceiver
             if (!OperatingSystem.IsWindows())
                 File.SetUnixFileMode(stage, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
             long total = 0;
+            var results = new List<TransferFileResult>();
             foreach (var metadata in transfer.Files)
             {
                 token.ThrowIfCancellationRequested();
@@ -99,6 +103,9 @@ internal sealed class FileReceiver
                         throw new InvalidDataException(
                             "Received file length does not match metadata."
                         );
+                    var hashHex = Convert.ToHexString(hash.GetHashAndReset());
+                    onFileVerified?.Invoke(metadata, hashHex);
+                    results.Add(new TransferFileResult(metadata.Id, hashHex, Path.Combine(final, metadata.RelativePath.Replace('/', Path.DirectorySeparatorChar))));
                 }
             }
             var complete = await TransferMessages
@@ -110,7 +117,7 @@ internal sealed class FileReceiver
             RejectReparseAncestors(root);
             RejectReparseAncestors(stage);
             Directory.Move(stage, final);
-            return final;
+            return new ReceivedFilesResult(final, results);
         }
         catch
         {

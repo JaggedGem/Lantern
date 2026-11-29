@@ -9,7 +9,7 @@ public partial class MainWindow
     private readonly Label _networkStatus = Ui.Label(Ui.Text("Starting_network_services"));
     private readonly Label _deviceHint = Ui.Label(Ui.Text("Looking_for_Lantern_devices_on_your_local_network"));
     private readonly TextBox _search = new ThemedTextBox() { Width = 270, PlaceholderText = "Search devices", AccessibleName = "Search nearby devices", Margin = new Padding(0, 4, 14, 4) };
-    private readonly ListView _devices = Ui.List(("Device", 290), ("Status", 115), ("Pairing", 145), ("Connection", 170), ("Last seen", 130));
+    private readonly ListView _devices = Ui.List(("Device", 250), ("Status", 105), ("Favorite", 75), ("Pairing", 130), ("Connection", 155), ("Last seen", 120));
     private readonly ListView _files = Ui.List(("File", 340), ("Size", 110), ("Location", 480));
     private readonly ComboBox _recipient = new ThemedComboBox() { Width = 350, DropDownStyle = ComboBoxStyle.DropDownList, DisplayMember = "Name", AccessibleName = "Recipient", Margin = new Padding(0, 3, 14, 0) };
     private readonly Label _fileHint = Ui.Label(Ui.Text("No_files_selected_Add_files_or_drop_them_here"));
@@ -22,6 +22,7 @@ public partial class MainWindow
     private readonly CheckBox _notifications = new ThemedCheckBox() { Text = "Show transfer notifications", AutoSize = true };
     private readonly CheckBox _minimizeToTray = new ThemedCheckBox() { Text = "Keep running in tray when closed or minimized", AutoSize = true };
     private readonly CheckBox _startWithWindows = new ThemedCheckBox() { Text = "Start Lantern when I sign in to Windows", AutoSize = true };
+    private readonly CheckBox _showAnimations = new ThemedCheckBox() { Text = "Show interface animations (row highlights and feedback)", AutoSize = true };
     private readonly ComboBox _theme = new ThemedComboBox() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 160, AccessibleName = "Theme" };
     private readonly Label _localId = Ui.Label(Ui.Text("Loading_installation_identity"));
     private readonly CheckBox _discoveryEnabled = new ThemedCheckBox() { Text = "Find and announce devices on the local network", AutoSize = true, Checked = true, AccessibleName = "Enable LAN discovery" };
@@ -51,8 +52,8 @@ public partial class MainWindow
         _networkStatus.Margin = new Padding(0, 10, 18, 0);
         root.Controls.Add(footer, 0, 2);
         Controls.Add(root);
-        BuildNearbyPage(); BuildSendPage(); BuildActivityPage(); BuildSettingsPage();
-        _search.TextChanged += (_, _) => RenderDevices();
+        BuildDevicesPage(); BuildSendPage(); BuildReceivePage(); BuildActivityPage(); BuildHistoryPage(); BuildReportsPage(); BuildSettingsPage();
+        _search.TextChanged += (_, _) => { RenderDevices(); DebounceSavedDeviceSearch(); };
         _devices.SelectedIndexChanged += (_, _) => UpdateActions();
         _devices.DoubleClick += async (_, _) => await ChooseDeviceAsync();
         _files.SelectedIndexChanged += (_, _) => UpdateActions();
@@ -64,25 +65,23 @@ public partial class MainWindow
         EnableFileDrop(this);
     }
 
+    private System.Windows.Forms.Timer? _savedSearchTimer;
+    private void DebounceSavedDeviceSearch()
+    {
+        if (_savedSearchTimer is null)
+        {
+            _savedSearchTimer = new System.Windows.Forms.Timer(components!) { Interval = 350 };
+            _savedSearchTimer.Tick += (_, _) => { _savedSearchTimer!.Stop(); RefreshSavedDevices(); };
+        }
+        _savedSearchTimer.Stop();
+        _savedSearchTimer.Start();
+    }
+
     private TabPage AddPage(string title, TableLayoutPanel layout, bool scroll = false)
     {
         var page = new TabPage(title) { BackColor = ThemePalette.Light.Surface, UseVisualStyleBackColor = false, Padding = new Padding(0) };
         if (scroll) { page.AutoScroll = true; layout.Dock = DockStyle.Top; layout.AutoSize = true; layout.AutoSizeMode = AutoSizeMode.GrowAndShrink; }
         page.Controls.Add(layout); _tabs.TabPages.Add(page); return page;
-    }
-
-    private void BuildNearbyPage()
-    {
-        var page = Ui.Page(Ui.Auto(), Ui.Auto(), Ui.Auto(), Ui.Fill(), Ui.Auto());
-        page.Controls.Add(Ui.Label(Ui.Text("Devices_nearby"), true), 0, 0);
-        page.Controls.Add(Ui.Label(Ui.Text("Open_Lantern_on_another_PC_connected_to_the_same_local_network")), 0, 1);
-        _chooseDeviceButton = Ui.Button(Ui.Text("Send_to_selected"), async (_, _) => await ChooseDeviceAsync(), true);
-        page.Controls.Add(Ui.Toolbar(_search, _chooseDeviceButton,
-            Ui.Button(Ui.Text("Refresh"), (_, _) => RefreshDevices()),
-            Ui.Button(Ui.Text("Pair_device"), async (_, _) => await PairDeviceAsync(SelectedDevice)), Ui.Button(Ui.Text("Add_by_IP"), (_, _) => AddManualDevice())), 0, 2);
-        page.Controls.Add(_devices, 0, 3); page.Controls.Add(_deviceHint, 0, 4);
-        _devices.AccessibleName = "Nearby devices";
-        AddPage(Ui.Text("Nearby_devices"), page);
     }
 
     private void BuildSendPage()
@@ -120,16 +119,17 @@ public partial class MainWindow
         var page = Ui.Page(Ui.Auto(), Ui.Auto(), Ui.Auto(), Ui.Auto(), Ui.Auto(), Ui.Auto(), Ui.Fill(), Ui.Auto(), Ui.Auto());
         page.Controls.Add(Ui.Label(Ui.Text("Settings_security"), true), 0, 0);
         page.Controls.Add(Ui.Label(Ui.Text("Changes_apply_when_you_save_Network_services_restart_with_the_new_settings")), 0, 1);
-        var form = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 3, RowCount = 8, Padding = new Padding(0, 0, 0, 16) };
+        var form = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 3, RowCount = 9, Padding = new Padding(0, 0, 0, 16) };
         form.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 160)); form.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); form.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        for (var row = 0; row < 8; row++) form.RowStyles.Add(Ui.Auto());
+        for (var row = 0; row < 9; row++) form.RowStyles.Add(Ui.Auto());
         void Field(string label, Control input, int row)
         { form.Controls.Add(Ui.Label(label), 0, row); form.Controls.Add(input, 1, row); input.Margin = new Padding(0, 0, 12, 16); }
         Field("Device name", _deviceName, 0); Field("Receive folder", _receiveFolder, 1);
         form.Controls.Add(Ui.Button(Ui.Text("Browse"), (_, _) => BrowseReceiveFolder()), 2, 1);
         Field("TCP port", _port, 2); form.Controls.Add(_discoveryEnabled, 1, 3);
         form.Controls.Add(_notifications, 1, 4); form.Controls.Add(_minimizeToTray, 1, 5); form.Controls.Add(_startWithWindows, 1, 6);
-        _theme.Items.AddRange(["System", "Light", "Dark"]); Field("Theme", _theme, 7);
+        form.Controls.Add(_showAnimations, 1, 7);
+        _theme.Items.AddRange(["System", "Light", "Dark"]); Field("Theme", _theme, 8);
         page.Controls.Add(form, 0, 2);
         page.Controls.Add(_localId, 0, 3);
         page.Controls.Add(Ui.Label(Ui.Text("Pair_both_PCs_using_their_device_IDs_and_verified_fingerprints_File_transfe")), 0, 4);

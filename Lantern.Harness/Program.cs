@@ -35,8 +35,12 @@ internal static class Program
                 "untrust" => await TrustAsync(args, true),
                 "settings" => await SettingsAsync(args),
                 "history" => await InspectAsync(args, false),
+                "db" => await DatabasePerformance.InspectDatabaseAsync(args),
+                "dbinfo" => await DatabasePerformance.InspectFileAsync(args),
                 "diagnostics" => await InspectAsync(args, true),
                 "benchmark" => await BenchmarkAsync(args),
+                "seed" => await DatabasePerformance.SeedAsync(args),
+                "dbperf" => await DatabasePerformance.BenchmarkAsync(args),
                 "receive" => await RunReceiverAsync(args),
                 "send" => await RunSenderAsync(args),
                 _ => PrintUsageAndFail(),
@@ -416,7 +420,10 @@ internal static class Program
             "  Lantern.Harness settings <data-directory> [device-name download-directory]"
         );
         Console.WriteLine("  Lantern.Harness history|diagnostics <data-directory>");
+        Console.WriteLine("  Lantern.Harness db <data-directory>");
         Console.WriteLine("  Lantern.Harness benchmark [MiB]");
+        Console.WriteLine("  Lantern.Harness seed <data-directory> <transfer-count>");
+        Console.WriteLine("  Lantern.Harness dbperf [transfer-count]");
     }
 
     private static void WriteMessage(string prefix, Message message)

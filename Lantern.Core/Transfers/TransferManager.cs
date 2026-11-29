@@ -80,7 +80,8 @@ public sealed class TransferManager : IAsyncDisposable
     public Task<Transfer> SendAsync(
         Device destination,
         IEnumerable<TransferSourceFile> sourceFiles,
-        CancellationToken token = default
+        CancellationToken token = default,
+        Guid? retryOfTransferId = null
     )
     {
         ArgumentNullException.ThrowIfNull(destination);
@@ -101,7 +102,8 @@ public sealed class TransferManager : IAsyncDisposable
             _localId,
             peer.Id,
             files.Select(file => file.Metadata),
-            DateTimeOffset.UtcNow
+            DateTimeOffset.UtcNow,
+            retryOfTransferId: retryOfTransferId
         );
         if (transfer.TotalBytes > _options.MaximumTransferBytes)
             throw new ArgumentException(
@@ -202,6 +204,7 @@ public sealed class TransferManager : IAsyncDisposable
             connection = await new NetworkClient()
                 .ConnectAsync(peer.IpAddress, peer.Port, connect.Token)
                 .ConfigureAwait(false);
+            operation.RemoteEndPoint = connection.RemoteEndPoint?.ToString();
             lock (_sync)
                 _connections.Add(connection);
             using var close = token.Register(connection.Dispose);
@@ -261,6 +264,7 @@ public sealed class TransferManager : IAsyncDisposable
             // Each write also has a bounded inactivity deadline; progress resets it.
             using var writes = CancellationTokenSource.CreateLinkedTokenSource(token);
             writes.CancelAfter(_options.InactivityTimeout);
+            var sentFiles = new List<TransferFileResult>();
             await new FileSender()
                 .SendAsync(
                     connection,
@@ -273,7 +277,16 @@ public sealed class TransferManager : IAsyncDisposable
                         Update(operation, state => state.ReportProgress(bytes), isProgress: true);
                         writes.CancelAfter(_options.InactivityTimeout);
                     },
-                    writes.Token
+                    writes.Token,
+                    (metadata, sha256, sourcePath) =>
+                    {
+                        lock (_sync)
+                        {
+                            operation.FileResults = sentFiles.Append(
+                                new TransferFileResult(metadata.Id, sha256, sourcePath)
+                            ).ToArray();
+                        }
+                    }
                 )
                 .ConfigureAwait(false);
             var acknowledgment = await TransferMessages
@@ -395,7 +408,7 @@ public sealed class TransferManager : IAsyncDisposable
             }
             using var closeOperation = operation.Cancellation.Token.Register(connection.Dispose);
             Update(operation, state => state.MarkWaitingForAcceptance());
-            request = new IncomingTransferRequestEventArgs(operation.State);
+            request = new IncomingTransferRequestEventArgs(operation.State, connection.RemoteEndPoint?.ToString());
             var handler = IncomingTransferRequested;
             if (handler == null)
                 request.Reject();
@@ -438,7 +451,7 @@ public sealed class TransferManager : IAsyncDisposable
                 )
                 .ConfigureAwait(false);
             Update(operation, state => state.Start(EventTime(state)));
-            operation.DestinationDirectory = await new FileReceiver()
+            var received = await new FileReceiver()
                 .ReceiveAsync(
                     connection,
                     operation.State,
@@ -453,6 +466,11 @@ public sealed class TransferManager : IAsyncDisposable
                     operation.Cancellation.Token
                 )
                 .ConfigureAwait(false);
+            lock (_sync)
+            {
+                operation.DestinationDirectory = received.DestinationDirectory;
+                operation.FileResults = received.Files;
+            }
             // Published files are complete locally even if the sender later loses this acknowledgment.
             Update(operation, state => state.Complete(EventTime(state)));
             await TransferMessages
@@ -536,8 +554,12 @@ public sealed class TransferManager : IAsyncDisposable
     private void Publish(Operation operation)
     {
         Transfer state;
+        IReadOnlyList<TransferFileResult>? fileResults;
         lock (_sync)
+        {
             state = operation.State;
+            fileResults = operation.FileResults;
+        }
         var handler = TransferChanged;
         if (handler == null)
             return;
@@ -550,7 +572,9 @@ public sealed class TransferManager : IAsyncDisposable
                     new TransferChangedEventArgs(
                         state,
                         operation.CurrentFileId,
-                        operation.DestinationDirectory
+                        operation.DestinationDirectory,
+                        operation.RemoteEndPoint,
+                        fileResults
                     )
                 );
             }
@@ -711,5 +735,7 @@ public sealed class TransferManager : IAsyncDisposable
         public long LastProgressNotification { get; set; }
         public Guid? CurrentFileId { get; set; }
         public string? DestinationDirectory { get; set; }
+        public string? RemoteEndPoint { get; set; }
+        public IReadOnlyList<TransferFileResult>? FileResults { get; set; }
     }
 }

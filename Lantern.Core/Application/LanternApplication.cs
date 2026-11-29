@@ -1,9 +1,12 @@
 using Lantern.Configuration;
+using Lantern.Data;
+using Lantern.Data.Services;
 using Lantern.Diagnostics;
 using Lantern.Models;
 using Lantern.Networking.Discovery;
 using Lantern.Security;
 using Lantern.Transfers;
+using Microsoft.EntityFrameworkCore;
 
 namespace Lantern.Application;
 
@@ -14,6 +17,11 @@ public sealed class LanternApplication : IAsyncDisposable
     private readonly SemaphoreSlim _lifecycle = new(1, 1);
     private readonly PeerIdentity _identity;
     private readonly FileStream _instanceLock;
+    private readonly IDbContextFactory<LanternDbContext> _database;
+    private readonly DevicePersistenceService _devicePersistence;
+    private readonly TransferHistoryService _persistedHistory;
+    private CancellationTokenSource? _sweepLifetime;
+    private Task? _sweep;
     private DeviceDiscovery? _discovery;
     private bool _running;
     private bool _disposed;
@@ -24,7 +32,7 @@ public sealed class LanternApplication : IAsyncDisposable
             "Lantern"
         );
 
-    public static LanternApplication Open(string? dataDirectory = null)
+    public static LanternApplication Open(string? dataDirectory = null, string? databasePath = null)
     {
         var directory = Path.GetFullPath(dataDirectory ?? DefaultDataDirectory);
         var settings = new SettingsStore(Path.Combine(directory, "settings.json")).Load();
@@ -32,7 +40,8 @@ public sealed class LanternApplication : IAsyncDisposable
             settings.DeviceName,
             settings.TcpPort,
             identityPath: Path.Combine(directory, "device-id.json"),
-            settings: settings
+            settings: settings,
+            databasePath: databasePath
         );
     }
 
@@ -42,7 +51,8 @@ public sealed class LanternApplication : IAsyncDisposable
         TransferOptions? transferOptions = null,
         DiscoveryOptions? discoveryOptions = null,
         string? identityPath = null,
-        LanternSettings? settings = null
+        LanternSettings? settings = null,
+        string? databasePath = null
     )
     {
         Settings =
@@ -74,6 +84,19 @@ public sealed class LanternApplication : IAsyncDisposable
                     UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
                 );
         }
+        // The stable database location is %LOCALAPPDATA%\Lantern\lantern.db. Custom data
+        // directories (tests, portable setups) keep the database beside their settings.
+        databasePath ??= directory == Path.GetFullPath(Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "Lantern"))
+            ? LanternDbContextFactory.DefaultDatabasePath
+            : Path.Combine(directory, "lantern.db");
+        DatabaseLocation = Path.GetFullPath(databasePath);
+        _database = new LanternDbContextFactory(DatabaseLocation);
+        DeviceRegistry = new(_database);
+        Reports = new(_database);
+        _devicePersistence = new(_database);
+        _persistedHistory = new(_database, ResolveLiveDevice);
         _instanceLock = new(
             Path.Combine(directory, "instance.lock"),
             FileMode.OpenOrCreate,
@@ -101,6 +124,8 @@ public sealed class LanternApplication : IAsyncDisposable
                     new(_identity, Trust)
                 );
                 Transfers.TransferChanged += OnTransferChanged;
+                Transfers.IncomingTransferRequested += (_, request) =>
+                    _persistedHistory.RecordIncomingRequested(request.Transfer, request.RemoteEndPoint);
                 Transfers.Error += (_, error) => ReportError("transfer", error);
             }
             catch
@@ -124,6 +149,12 @@ public sealed class LanternApplication : IAsyncDisposable
     public TransferHistory History { get; }
     public DiagnosticLog Log { get; }
     public TransferManager Transfers { get; }
+    public string DatabaseLocation { get; }
+    public IDbContextFactory<LanternDbContext> Database => _database;
+    public DeviceRegistry DeviceRegistry { get; }
+    public DevicePersistenceService DevicePersistence => _devicePersistence;
+    public TransferHistoryService PersistedHistory => _persistedHistory;
+    public ReportService Reports { get; }
     public Task DiscoveryCompletion => _discovery?.Completion ?? Task.CompletedTask;
     public LocalDevice? LocalDevice { get; private set; }
     public event EventHandler? DevicesChanged;
@@ -133,6 +164,9 @@ public sealed class LanternApplication : IAsyncDisposable
 
     public IReadOnlyList<Device> GetDevices() =>
         _discovery?.GetDiscoveredDevices() ?? Array.Empty<Device>();
+
+    private Device? ResolveLiveDevice(Guid id) =>
+        _discovery?.GetDiscoveredDevices().FirstOrDefault(device => device.Id == id);
 
     public ApplicationDiagnostics GetDiagnostics() =>
         new(
@@ -155,6 +189,9 @@ public sealed class LanternApplication : IAsyncDisposable
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (_running)
                 throw new InvalidOperationException("The application is already running.");
+            // The database must be ready before any service can persist observations.
+            await DatabaseInitializer.InitializeAsync(_database, token).ConfigureAwait(false);
+            await _persistedHistory.RecoverInterruptedAsync(token).ConfigureAwait(false);
             await Transfers.StartAsync(token).ConfigureAwait(false);
             try
             {
@@ -162,9 +199,9 @@ public sealed class LanternApplication : IAsyncDisposable
                 if (Settings.DiscoveryEnabled)
                 {
                     var discovery = new DeviceDiscovery(LocalDevice, _discoveryOptions);
-                    discovery.DeviceDiscovered += (_, _) => NotifyDevicesChanged();
-                    discovery.DeviceUpdated += (_, _) => NotifyDevicesChanged();
-                    discovery.DeviceStatusChanged += (_, _) => NotifyDevicesChanged();
+                    discovery.DeviceDiscovered += (_, args) => _devicePersistence.Observe(args.Device);
+                    discovery.DeviceUpdated += (_, args) => _devicePersistence.Observe(args.Device);
+                    discovery.DeviceStatusChanged += (_, args) => _devicePersistence.Observe(args.Device);
                     discovery.DeviceRemoved += (_, _) => NotifyDevicesChanged();
                     discovery.Error += (_, error) => ReportError("discovery", error);
                     try
@@ -177,6 +214,11 @@ public sealed class LanternApplication : IAsyncDisposable
                         throw;
                     }
                     _discovery = discovery;
+                    _sweepLifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
+                    _sweep = _devicePersistence.RunSweepAsync(
+                        GetDevices,
+                        _sweepLifetime.Token
+                    );
                 }
                 _running = true;
                 WriteLog("application", "Started.");
@@ -218,8 +260,77 @@ public sealed class LanternApplication : IAsyncDisposable
         return await Transfers.SendAsync(peer, files, token).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Retries a failed outgoing transfer when its original source files still exist and are
+    /// unchanged. The failed record stays in history; the retry links back to it.
+    /// </summary>
+    public async Task<Transfer> RetryTransferAsync(Guid failedTransferId, CancellationToken token = default)
+    {
+        var source = await _persistedHistory.GetRetrySourceAsync(failedTransferId, token).ConfigureAwait(false)
+            ?? throw new InvalidOperationException(
+                "Only failed outgoing transfers with known local source files can be retried."
+            );
+        if (source.RemoteDeviceId == Guid.Empty)
+            throw new InvalidOperationException(
+                "The original device is no longer saved, so the transfer cannot be retried."
+            );
+        var files = new List<TransferSourceFile>();
+        foreach (var file in source.Files)
+        {
+            var info = new FileInfo(file.LocalPath);
+            if (!info.Exists)
+                throw new FileNotFoundException(
+                    $"The original source file no longer exists: {file.LocalPath}",
+                    file.LocalPath
+                );
+            if ((info.Attributes & FileAttributes.ReparsePoint) != 0)
+                throw new IOException($"The original source file is no longer selectable: {file.LocalPath}");
+            if (info.Length != file.FileSize)
+                throw new InvalidDataException(
+                    $"The original source file changed since the transfer: {file.LocalPath}"
+                );
+            var metadata = new TransferFile(
+                Guid.NewGuid(),
+                file.FileName,
+                info.Length,
+                new DateTimeOffset(info.LastWriteTimeUtc)
+            );
+            files.Add(new TransferSourceFile(metadata, file.LocalPath));
+        }
+        var peer =
+            GetDevices()
+                .SingleOrDefault(device =>
+                    device.Id == source.RemoteDeviceId && device.Status == DeviceStatus.Online
+                )
+            ?? throw new InvalidOperationException(
+                $"{source.RemoteDeviceName} is not currently online. Retry when the device reappears."
+            );
+        return await Transfers
+            .SendAsync(peer, files, token, retryOfTransferId: failedTransferId)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>Persists a user-added (add-by-IP) device even before it is ever discovered.</summary>
+    public async Task AddManualDeviceAsync(Guid deviceId, string name, string ipAddress, int port, CancellationToken token = default)
+    {
+        if (deviceId == Guid.Empty) throw new ArgumentException("Empty device identifier.", nameof(deviceId));
+        if (deviceId == DeviceId) throw new ArgumentException("This is the local device.", nameof(deviceId));
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        ArgumentException.ThrowIfNullOrWhiteSpace(ipAddress);
+        if (name.Length > 128 || name.Any(char.IsControl))
+            throw new ArgumentException("Invalid device name.", nameof(name));
+        if (port is < 1 or > 65535)
+            throw new ArgumentOutOfRangeException(nameof(port), port, "The port must be between 1 and 65535.");
+        var address = System.Net.IPAddress.Parse(ipAddress);
+        var now = DateTime.UtcNow;
+        await DeviceRegistry
+            .UpsertObservationAsync(deviceId, name, ipAddress, port, now, manuallyAdded: true, token)
+            .ConfigureAwait(false);
+    }
+
     private void OnTransferChanged(object? sender, TransferChangedEventArgs args)
     {
+        _persistedHistory.Observe(args);
         if (!TransferHistory.IsTerminal(args.Transfer.Status))
             return;
         try
@@ -313,6 +424,15 @@ public sealed class LanternApplication : IAsyncDisposable
     {
         try
         {
+            _sweepLifetime?.Cancel();
+            if (_sweep is { IsCompleted: false } sweep)
+            {
+                try { await sweep.ConfigureAwait(false); }
+                catch (OperationCanceledException) { }
+            }
+            _sweep = null;
+            _sweepLifetime?.Dispose();
+            _sweepLifetime = null;
             if (_discovery != null)
                 await _discovery.DisposeAsync().ConfigureAwait(false);
         }
@@ -321,6 +441,9 @@ public sealed class LanternApplication : IAsyncDisposable
             _discovery = null;
             LocalDevice = null;
             await Transfers.StopAsync().ConfigureAwait(false);
+            // Flush queued device and history observations before returning.
+            await _devicePersistence.StopAsync().ConfigureAwait(false);
+            await _persistedHistory.StopAsync().ConfigureAwait(false);
             _running = false;
             WriteLog("application", "Stopped.");
         }
@@ -346,8 +469,18 @@ public sealed class LanternApplication : IAsyncDisposable
                 }
                 finally
                 {
-                    _identity.Dispose();
-                    _instanceLock.Dispose();
+                    try
+                    {
+                        await _devicePersistence.DisposeAsync().ConfigureAwait(false);
+                        await _persistedHistory.DisposeAsync().ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        _identity.Dispose();
+                        _instanceLock.Dispose();
+                        // Close pooled SQLite connections so the database directory can be removed.
+                        if (_database is LanternDbContextFactory concrete) concrete.ClearPool();
+                    }
                 }
             }
         }

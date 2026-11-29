@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using Lantern.Models;
 using Lantern.Networking;
 using Lantern.Networking.Protocol;
 
@@ -11,7 +12,8 @@ internal sealed class FileSender
         Guid transferId,
         IReadOnlyList<TransferSourceFile> files,
         Action<long, Guid> progress,
-        CancellationToken token
+        CancellationToken token,
+        Action<TransferFile, string, string>? onFileVerified = null
     )
     {
         var buffer = new byte[TransferOptions.ChunkSizeBytes];
@@ -68,13 +70,15 @@ internal sealed class FileSender
             }
             if (await source.ReadAsync(buffer.AsMemory(0, 1), token).ConfigureAwait(false) != 0)
                 throw new IOException("The selected file grew while sending.");
+            var hashHex = Convert.ToHexString(hash.GetHashAndReset());
+            onFileVerified?.Invoke(file.Metadata, hashHex, file.SourcePath);
             await TransferMessages
                 .SendAsync(
                     connection,
                     new FileCompletePayload(
                         transferId,
                         file.Metadata.Id,
-                        Convert.ToHexString(hash.GetHashAndReset())
+                        hashHex
                     ),
                     token
                 )

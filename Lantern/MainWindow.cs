@@ -48,6 +48,7 @@ public partial class MainWindow : Form
         catch (Exception ex) when (IsUserError(ex)) { ShowError("Settings could not be loaded. Save corrected settings to replace them.", ex); }
         if (_closing) return;
         LoadSettingsFields(); CreateTray(); ApplyAppearance();
+        Animations.ApplyPreference(_settings);
         await RestartServicesAsync();
         if (_closing) return;
         _refreshTimer = new System.Windows.Forms.Timer(components!) { Interval = 3000 };
@@ -99,11 +100,26 @@ public partial class MainWindow : Form
             _networkStatus.Text = $"Ready • TCP {application.LocalDevice.Port} • {(_settings.DiscoveryEnabled ? "LAN discovery on" : "Discovery off — add devices by IP")}";
             Theme.SetRole(_networkStatus, ThemeRole.Muted); _retryButton.Visible = false;
             RefreshDevices();
+            ReloadHistory();
+            _ = RefreshReportsAsync();
+        }
+        catch (Data.DatabaseUnavailableException ex)
+        {
+            await StopApplicationAsync();
+            _networkStatus.Text = "Database problem";
+            Theme.SetRole(_networkStatus, ThemeRole.Danger);
+            _retryButton.Visible = true;
+            MessageBox.Show(this,
+                $"{ex.Message}\r\n\r\nDetails are in the logs folder inside your Lantern application data.",
+                "Lantern database", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
         catch (Exception ex) when (IsUserError(ex))
         {
             await StopApplicationAsync();
-            _networkStatus.Text = $"Network unavailable: {ex.Message}";
+            var cause = ex is Microsoft.Data.Sqlite.SqliteException or Microsoft.EntityFrameworkCore.DbUpdateException
+                ? "Database error"
+                : "Network unavailable";
+            _networkStatus.Text = $"{cause}: {ex.Message}";
             Theme.SetRole(_networkStatus, ThemeRole.Danger); _retryButton.Visible = true;
         }
         finally
@@ -113,13 +129,15 @@ public partial class MainWindow : Form
     }
 
     private Device? SelectedDevice => _devices.SelectedItems.Count > 0 ? _devices.SelectedItems[0].Tag as Device : null;
-    private string PeerName(Guid id) => _knownDevices.TryGetValue(id, out var device) ? device.Name : id.ToString("D");
+    private string PeerName(Guid id) => _knownDevices.TryGetValue(id, out var device) ? device.Name
+        : _savedDevices.TryGetValue(id, out var saved) ? saved.DisplayName : id.ToString("D");
     private void RefreshDevices()
     {
         if (_closing) return;
         _knownDevices.Clear();
         foreach (var device in _manualDevices.Values) _knownDevices[device.Id] = device;
         if (_application is { } application) foreach (var device in application.GetDevices()) _knownDevices[device.Id] = device;
+        RefreshSavedDevices();
         RenderDevices();
     }
 
@@ -129,39 +147,94 @@ public partial class MainWindow : Form
         var selectedId = SelectedDevice?.Id;
         var recipientId = (_recipient.SelectedItem as Device)?.Id;
         var search = _search.Text.Trim();
-        var devices = _knownDevices.Values.OrderByDescending(d => d.Status == DeviceStatus.Online).ThenBy(d => d.Name).ToArray();
-        var trust = _application?.Trust.GetTrustedPeers();
-        var visible = devices.Where(d => d.Name.Contains(search, StringComparison.CurrentCultureIgnoreCase) || d.IpAddress.ToString().Contains(search, StringComparison.OrdinalIgnoreCase)).ToArray();
-        var visibleIds = visible.Select(d => d.Id.ToString()).ToHashSet();
-        _devices.BeginUpdate();
-        foreach (var item in _devices.Items.Cast<ListViewItem>().Where(i => !visibleIds.Contains(i.Name)).ToArray()) _devices.Items.Remove(item);
-        foreach (var device in visible)
+        var palette = Theme.PaletteFor(_devices);
+        // The registry is the durable source; live discovery adds presence for online devices.
+        var merged = new Dictionary<Guid, (string Name, Device? Live)>();
+        foreach (var saved in _savedDevices.Values) merged[saved.Id] = (saved.DisplayName, null);
+        foreach (var device in _knownDevices.Values)
         {
-            var manual = _manualDevices.ContainsKey(device.Id);
-            var values = new[] { device.Name, manual ? "Manual" : device.Status.ToString(), trust?.ContainsKey(device.Id) == true ? "Paired locally" : "Pair first",
-                $"{device.IpAddress}:{device.Port}", manual ? "Added by IP" : $"{Math.Max(0, (int)(DateTimeOffset.UtcNow - device.LastSeen).TotalSeconds)}s ago" };
-            var item = _devices.Items[device.Id.ToString()];
+            var name = _savedDevices.TryGetValue(device.Id, out var saved) ? saved.DisplayName : device.Name;
+            merged[device.Id] = (name, device);
+        }
+        var visible = merged
+            .Where(entry => entry.Value.Name.Contains(search, StringComparison.CurrentCultureIgnoreCase)
+                || entry.Value.Live is { } live && (live.IpAddress.ToString().Contains(search, StringComparison.OrdinalIgnoreCase)))
+            .OrderByDescending(entry => _savedDevices.TryGetValue(entry.Key, out var saved) && saved.IsFavorite)
+            .ThenByDescending(entry => entry.Value.Live is { Status: DeviceStatus.Online })
+            .ThenBy(entry => entry.Value.Name, StringComparer.CurrentCultureIgnoreCase)
+            .ToArray();
+        var visibleIds = visible.Select(entry => entry.Key.ToString()).ToHashSet();
+        var trust = _application?.Trust.GetTrustedPeers();
+        _devices.BeginUpdate();
+        foreach (var item in _devices.Items.Cast<ListViewItem>().Where(item => !visibleIds.Contains(item.Name)).ToArray())
+            _devices.Items.Remove(item);
+        foreach (var entry in visible)
+        {
+            var (name, live) = entry.Value;
+            var id = entry.Key;
+            var manual = _manualDevices.ContainsKey(id);
+            var saved = _savedDevices.GetValueOrDefault(id);
+            var online = live is { Status: DeviceStatus.Online };
+            var status = manual && live is null ? "Manual" : live is null ? "Offline" : live!.Status.ToString();
+            var lastSeen = saved is { LastSeenAtUtc: { } seen }
+                ? FormatAge(seen, online)
+                : live is { } device ? FormatAge(device.LastSeen.DateTime, online) : "—";
+            var values = new[] { name, status, saved is { IsFavorite: true } ? "★" : "",
+                trust?.ContainsKey(id) == true ? "Paired locally" : "Pair first",
+                $"{(live?.IpAddress.ToString() ?? saved?.LastKnownIpAddress ?? "—")}:{(live?.Port ?? saved?.LastKnownPort ?? 0)}", lastSeen };
+            var item = _devices.Items[id.ToString()];
+            var isNew = item is null;
             if (item is null)
             {
-                item = new ListViewItem(values) { Name = device.Id.ToString(), Tag = device };
-                _devices.Items.Add(item); item.Selected = selectedId == device.Id;
+                item = new ListViewItem(values) { Name = id.ToString(), Tag = live };
+                _devices.Items.Add(item);
+                Animations.Flash(item, WithAlpha(palette.Selection, 90));
             }
-            else { for (var i = 0; i < values.Length; i++) item.SubItems[i].Text = values[i]; item.Tag = device; }
+            else
+            {
+                var changed = false;
+                for (var index = 0; index < values.Length; index++)
+                {
+                    if (item.SubItems[index].Text == values[index]) continue;
+                    item.SubItems[index].Text = values[index];
+                    changed = true;
+                }
+                item.Tag = live;
+                if (changed) Animations.Flash(item, WithAlpha(palette.Selection, 55), 450);
+            }
+            if (selectedId == id) item.Selected = true;
         }
         _devices.EndUpdate();
-        var online = devices.Where(d => d.Status == DeviceStatus.Online).ToArray();
+        var onlineDevices = merged.Values.Where(entry => entry.Live is { Status: DeviceStatus.Online }).ToArray();
         var existing = _recipient.Items.Cast<Device>().ToArray();
-        if (!existing.Select(d => (d.Id, d.Name, d.IpAddress, d.Port)).SequenceEqual(online.Select(d => (d.Id, d.Name, d.IpAddress, d.Port))))
+        if (!existing.Select(device => (device.Id, device.Name, device.IpAddress, device.Port))
+            .SequenceEqual(onlineDevices.Select(entry => (entry.Live!.Id, entry.Live.Name, entry.Live.IpAddress, entry.Live.Port))))
         {
             _recipient.BeginUpdate(); _recipient.Items.Clear();
-            foreach (var device in online) _recipient.Items.Add(device);
-            _recipient.SelectedItem = _recipient.Items.Cast<Device>().FirstOrDefault(d => d.Id == recipientId);
+            foreach (var entry in onlineDevices) _recipient.Items.Add(entry.Live!);
+            _recipient.SelectedItem = _recipient.Items.Cast<Device>().FirstOrDefault(device => device.Id == recipientId);
             if (_recipient.SelectedIndex < 0 && _recipient.Items.Count == 1) _recipient.SelectedIndex = 0;
             _recipient.EndUpdate();
         }
-        _deviceHint.Text = devices.Length == 0 ? "No devices yet. Open Lantern on another PC or add a device by IP." :
-            _devices.Items.Count == 0 ? "No devices match your search." : $"{devices.Count(d => d.Status == DeviceStatus.Online)} online • Pair both PCs before your first transfer.";
+        var knownCount = merged.Count;
+        var onlineCount = onlineDevices.Length;
+        _deviceHint.Text = knownCount == 0 ? "No devices yet. Open Lantern on another PC or add a device by IP." :
+            _devices.Items.Count == 0 ? "No devices match your search." :
+            $"{onlineCount} online • {knownCount - onlineCount} offline • Pair both PCs before your first transfer.";
         UpdateActions();
+        UpdateDeviceActions();
+    }
+
+    private static string FormatAge(DateTime timestampUtc, bool online)
+    {
+        if (online) return "Now";
+        var age = DateTime.UtcNow - timestampUtc;
+        if (age < TimeSpan.Zero) age = TimeSpan.Zero;
+        if (age.TotalMinutes < 1) return "Just now";
+        if (age.TotalHours < 1) return $"{(int)age.TotalMinutes} min ago";
+        if (age.TotalDays < 1) return $"{(int)age.TotalHours} h ago";
+        if (age.TotalDays < 30) return $"{(int)age.TotalDays} d ago";
+        return timestampUtc.ToLocalTime().ToString("d");
     }
 
     private async Task ChooseDeviceAsync()
@@ -179,6 +252,17 @@ public partial class MainWindow : Form
     {
         if (device.Id == _application?.DeviceId) { MessageBox.Show(this, "Choose another PC's device ID.", "This is your device"); return; }
         _manualDevices[device.Id] = device; RefreshDevices(); _recipient.SelectedItem = _knownDevices.GetValueOrDefault(device.Id);
+        // Persist manual devices so they survive restarts even before the first discovery.
+        if (_application is { } application)
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await application.AddManualDeviceAsync(device.Id, device.Name, device.IpAddress.ToString(), device.Port);
+                    Post(RefreshSavedDevices);
+                }
+                catch (Exception ex) when (IsUserError(ex)) { Post(() => ShowError("The device could not be saved.", ex)); }
+            });
     }
 
     private async Task PickFilesAsync()
@@ -231,7 +315,7 @@ public partial class MainWindow : Form
         try
         {
             var task = application.Transfers.SendAsync(device, files, _lifetime.Token);
-            _selectedSources.Clear(); RenderFiles(); _tabs.SelectedIndex = 2;
+            _selectedSources.Clear(); RenderFiles(); _tabs.SelectedIndex = 3;
             await task;
         }
         catch (Exception ex) when (IsUserError(ex)) { ShowError("Could not start the transfer. Check that both PCs are paired and online.", ex); }
@@ -283,10 +367,14 @@ public partial class MainWindow : Form
         var row = TransferRow.From(args, PeerName(peerId));
         if (_transfers.TryGetValue(row.Id, out var previous) && row.SavedFolder is null) row = row with { SavedFolder = previous.SavedFolder };
         _transfers[row.Id] = row; RenderTransfer(row);
+        RenderReceivePage();
         if (_detailWindows.TryGetValue(row.Id, out var details)) details.UpdateTransfer(row);
         if (row.IsFinished)
         {
             if (_incomingDialogs.TryGetValue(row.Id, out var dialog)) dialog.Close();
+            // Terminal transfers land in the persistent history; refresh the visible page.
+            ReloadHistory();
+            RefreshSavedDevices();
             foreach (var old in _transfers.Values.Where(t => t.IsFinished).OrderByDescending(t => t.StartedAt).Skip(256).ToArray())
             { _transfers.Remove(old.Id); _activity.Items.RemoveByKey(old.Id.ToString()); }
         }
@@ -297,10 +385,22 @@ public partial class MainWindow : Form
         var item = _activity.Items.Cast<ListViewItem>().FirstOrDefault(i => i.Name == transfer.Id.ToString());
         var values = new[] { transfer.Files, transfer.Peer, transfer.Direction.ToString(), Ui.Status(transfer.State),
             $"{transfer.Percent}% • {Ui.Size(transfer.BytesTransferred)} / {Ui.Size(transfer.TotalBytes)}", transfer.StartedAt.LocalDateTime.ToString("g") };
-        if (item is null) { item = new ListViewItem(values) { Name = transfer.Id.ToString(), Tag = transfer }; _activity.Items.Insert(0, item); }
-        else { for (var i = 0; i < values.Length; i++) item.SubItems[i].Text = values[i]; item.Tag = transfer; }
+        var palette = Theme.PaletteFor(_activity);
+        if (item is null)
+        {
+            item = new ListViewItem(values) { Name = transfer.Id.ToString(), Tag = transfer };
+            _activity.Items.Insert(0, item);
+            Animations.Flash(item, WithAlpha(palette.Selection, 80));
+        }
+        else
+        {
+            for (var i = 0; i < values.Length; i++) item.SubItems[i].Text = values[i];
+            item.Tag = transfer;
+        }
         item.ToolTipText = transfer.Error ?? transfer.Files;
         item.ForeColor = Theme.ItemForeground(item, Theme.PaletteFor(_activity));
+        if (transfer.IsFinished)
+            Animations.Flash(item, transfer.State == TransferStatus.Completed ? palette.Success : palette.Danger, 900);
     }
     private TransferRow? SelectedTransfer => _activity.SelectedItems.Count > 0 ? _activity.SelectedItems[0].Tag as TransferRow : null;
     private void CancelSelectedTransfer() { if (SelectedTransfer is { IsFinished: false } transfer) _application?.Transfers.Cancel(transfer.Id); }
@@ -345,7 +445,8 @@ public partial class MainWindow : Form
     {
         _deviceName.Text = _settings.DeviceName; _receiveFolder.Text = _settings.DownloadDirectory; _port.Value = _settings.TcpPort;
         _discoveryEnabled.Checked = _settings.DiscoveryEnabled; _notifications.Checked = _settings.ShowNotifications;
-        _minimizeToTray.Checked = _settings.MinimizeToTray; _startWithWindows.Checked = _settings.StartWithWindows; _theme.SelectedItem = _settings.Theme;
+        _minimizeToTray.Checked = _settings.MinimizeToTray; _startWithWindows.Checked = _settings.StartWithWindows;
+        _showAnimations.Checked = _settings.ShowAnimations; _theme.SelectedItem = _settings.Theme;
     }
     private void BrowseReceiveFolder()
     {
@@ -359,7 +460,7 @@ public partial class MainWindow : Form
         {
             var updated = _settings with { DeviceName = _deviceName.Text.Trim(), DownloadDirectory = _receiveFolder.Text.Trim(), TcpPort = (int)_port.Value,
                 DiscoveryEnabled = _discoveryEnabled.Checked, ShowNotifications = _notifications.Checked, MinimizeToTray = _minimizeToTray.Checked,
-                StartWithWindows = _startWithWindows.Checked, Theme = _theme.SelectedItem as string ?? "System" };
+                StartWithWindows = _startWithWindows.Checked, ShowAnimations = _showAnimations.Checked, Theme = _theme.SelectedItem as string ?? "System" };
             updated.Validate();
             if (_transfers.Values.Any(t => !t.IsFinished) && MessageBox.Show(this, "Saving settings cancels active transfers and restarts network services. Continue?", "Apply settings", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) return;
             var previousStartup = _settings.StartWithWindows;
@@ -378,6 +479,7 @@ public partial class MainWindow : Form
                 else _settingsStore.Save(updated);
             });
             _settings = updated; ApplyAppearance();
+            Animations.ApplyPreference(_settings);
             await RestartServicesAsync(); _settingsHint.Text = "Settings saved. Every incoming transfer requires your approval.";
         }
         catch (Exception ex) when (IsUserError(ex)) { ShowError("Settings could not be saved.", ex); }
@@ -448,11 +550,11 @@ public partial class MainWindow : Form
         var menu = new ContextMenuStrip(components!);
         menu.Items.Add("Open Lantern", null, (_, _) => ShowMainWindow());
         menu.Items.Add("Send files…", null, async (_, _) => { ShowMainWindow(); await PickFilesAsync(); });
-        menu.Items.Add("Settings", null, (_, _) => { ShowMainWindow(); _tabs.SelectedIndex = 3; });
+        menu.Items.Add("Settings", null, (_, _) => { ShowMainWindow(); _tabs.SelectedIndex = 6; });
         menu.Items.Add(new ToolStripSeparator()); menu.Items.Add("Exit", null, (_, _) => RequestExit());
         _tray = new NotifyIcon(components!) { Icon = SystemIcons.Application, Text = "Lantern — share nearby", ContextMenuStrip = menu, Visible = true };
         _tray.DoubleClick += (_, _) => ShowMainWindow();
-        _tray.BalloonTipClicked += (_, _) => { ShowMainWindow(); _tabs.SelectedIndex = 2; };
+        _tray.BalloonTipClicked += (_, _) => { ShowMainWindow(); _tabs.SelectedIndex = 3; };
     }
     private void NotifyTransfer(TransferChangedEventArgs args)
     {
@@ -470,6 +572,7 @@ public partial class MainWindow : Form
         if (e.CloseReason == CloseReason.UserClosing && _settings.MinimizeToTray && !_exitRequested) { Hide(); return; }
         if (!_fatalError && e.CloseReason != CloseReason.WindowsShutDown && _transfers.Values.Any(t => !t.IsFinished) && MessageBox.Show(this, "Exit Lantern and cancel active transfers?", "Exit Lantern", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) { _exitRequested = false; return; }
         _closing = true; _refreshTimer?.Stop(); _lifetime.Cancel(); Enabled = false;
+        Animations.Shutdown();
         await _lifecycle.WaitAsync();
         try { await StopApplicationAsync(); }
         catch (Exception ex) when (IsUserError(ex)) { Trace.TraceError(ex.ToString()); }
@@ -493,7 +596,7 @@ public partial class MainWindow : Form
     {
         if (e.Control && e.KeyCode == Keys.O) { e.SuppressKeyPress = true; await PickFilesAsync(); }
         else if (e.Control && e.KeyCode == Keys.Q) { e.SuppressKeyPress = true; RequestExit(); }
-        else if (e.Control && e.KeyCode == Keys.Oemcomma) { e.SuppressKeyPress = true; _tabs.SelectedIndex = 3; }
+        else if (e.Control && e.KeyCode == Keys.Oemcomma) { e.SuppressKeyPress = true; _tabs.SelectedIndex = 6; }
         else if (e.KeyCode == Keys.F5) { e.SuppressKeyPress = true; RefreshDevices(); }
         else if (e.KeyCode == Keys.Delete && _files.Focused) { e.SuppressKeyPress = true; RemoveSelectedFile(); }
     }
@@ -503,7 +606,9 @@ public partial class MainWindow : Form
         try { BeginInvoke((Action)(() => { if (!IsDisposed) action(); })); }
         catch (InvalidOperationException) when (_closing || IsDisposed) { }
     }
+    private static Color WithAlpha(Color color, int alpha) => Animations.WithAlpha(color, alpha);
     private static bool IsUserError(Exception ex) => ex is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or
-        System.Net.Sockets.SocketException or System.Security.Cryptography.CryptographicException or System.Text.Json.JsonException or OperationCanceledException or System.Security.SecurityException;
+        System.Net.Sockets.SocketException or System.Security.Cryptography.CryptographicException or System.Text.Json.JsonException or OperationCanceledException or System.Security.SecurityException
+        or Microsoft.Data.Sqlite.SqliteException or Microsoft.EntityFrameworkCore.DbUpdateException;
     private void ShowError(string message, Exception ex) { if (!_closing) MessageBox.Show(this, $"{message}\r\n\r\n{ex.Message}", "Lantern", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
 }

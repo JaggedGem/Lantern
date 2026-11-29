@@ -13,8 +13,8 @@ public sealed class WorkflowTests
     [Fact]
     public Task SettingsSave_RestartsServicesAndPersistsEdits() => RunAsync(async (form, directory) =>
     {
-        var tabs = Find<TabControl>(form, "Main navigation"); Assert.Equal(4, tabs.TabPages.Count);
-        Assert.False(Find<Button>(form, "Send files").Enabled); tabs.SelectedIndex = 3;
+        var tabs = Find<TabControl>(form, "Main navigation"); Assert.Equal(7, tabs.TabPages.Count);
+        Assert.False(Find<Button>(form, "Send files").Enabled); tabs.SelectedIndex = 6;
         Find<TextBox>(form, "This device's name").Text = "Renamed PC";
         Find<ComboBox>(form, "Theme").SelectedItem = "Dark";
         Find<Button>(form, "Save settings").PerformClick();
@@ -87,6 +87,48 @@ public sealed class WorkflowTests
         Find<Button>(form.OwnedForms.OfType<DecisionDialog>().Single(), "Decline").PerformClick();
         Assert.Equal(TransferStatus.Rejected, (await again).Status);
     });
+
+    [Fact]
+    public Task ReportsPage_ListsAndSummaryOccupyTheirShares()
+    {
+        return RunAsync(async (form, directory) =>
+        {
+            form.ClientSize = new Size(1200, 850); // Typical desktop height; the layout must hold up here.
+            var tabs = Find<TabControl>(form, "Main navigation");
+            tabs.SelectedTab = tabs.TabPages.Cast<TabPage>().Single(page => page.Text == "Reports");
+            await UntilAsync(() => form.IsHandleCreated && tabs.SelectedTab!.Height > 100);
+            System.Windows.Forms.Application.DoEvents();
+            var devices = Find<ListView>(form, "Most active devices");
+            var types = Find<ListView>(form, "File types");
+            var timeline = Find<ListView>(form, "Volume over time");
+            var failures = Find<ListView>(form, "Failed transfers");
+            var summary = Find<TextBox>(form, "Transfer summary");
+            var diagnostics = Describe(tabs.SelectedTab!);
+            // Every report area must actually be visible with usable height; the original
+            // AutoSize-row bug collapsed them to a few pixels.
+            Assert.True(devices.Height > 60, $"devices {devices.Height}\r\n{diagnostics}");
+            Assert.True(types.Height > 60, $"types {types.Height}\r\n{diagnostics}");
+            Assert.True(timeline.Height > 60, $"timeline {timeline.Height}");
+            Assert.True(failures.Height > 40, $"failures {failures.Height}");
+            Assert.True(summary.Height > 60, $"summary {summary.Height}");
+            Assert.True(devices.Visible && types.Visible && timeline.Visible && failures.Visible && summary.Visible);
+        });
+    }
+
+    private static string Describe(Control control) => Describe(control, 0);
+
+    private static string Describe(Control control, int depth)
+    {
+        var indent = new string(' ', depth * 2);
+        var lines = new List<string> { $"{indent}{control.GetType().Name} '{(string.IsNullOrEmpty(control.AccessibleName) ? control.Text : control.AccessibleName)}' h={control.Height} dock={control.Dock}" };
+        if (control is TableLayoutPanel panel)
+            foreach (var style in panel.RowStyles.Cast<RowStyle>().Select((style, index) => (style, index)))
+                lines.Add($"{indent}  row{style.index}: {style.style.SizeType} {style.style.Height:0}");
+        foreach (Control child in control.Controls)
+            if (depth < 6)
+                lines.Add(Describe(child, depth + 1));
+        return string.Join("\r\n", lines);
+    }
 
     private static Device DeviceFor(LanternApplication application)
     {
